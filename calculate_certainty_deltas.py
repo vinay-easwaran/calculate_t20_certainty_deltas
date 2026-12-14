@@ -1,10 +1,7 @@
 import pandas as pd
 import numpy as np
-import duckdb
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression
-
-UNCHASEABLE_PLACEHOLDER = 99.0
 
 
 def clean_expected_runs_to_score(expected_runs_to_score):
@@ -21,39 +18,7 @@ def get_runs_left_to_get(row):
     return runs_left_to_get
 
 
-def get_required_rpb(row):
-    if row.running_legal_balls >= 120:
-        return UNCHASEABLE_PLACEHOLDER
-    balls_left = 120 - row.running_legal_balls
-    return row.runs_left_to_get / balls_left
-
-
-def get_empirically_adjusted_runs_left_to_get(row, empirical_runs_required_average):
-    # if row.runs_left_to_get == 0:
-    #     return 0
-    return row.runs_left_to_get - empirical_runs_required_average.loc[row.running_legal_balls]
-
-
-def get_empirically_adjusted_required_rpb(row, empirical_runs_required_average):
-    if row.runs_left_to_get == 0:
-        return 0
-    if row.running_legal_balls >= 120:
-        return UNCHASEABLE_PLACEHOLDER
-    balls_left = 120 - row.running_legal_balls
-    return row['required_rpb'] - (empirical_runs_required_average.loc[row.running_legal_balls] / balls_left)
-
-
-def unchaseable_situation(row):
-    runs_left_to_get, running_legal_balls = row.runs_left_to_get, row.running_legal_balls
-    if runs_left_to_get > 0 and running_legal_balls >= 120:
-        return 1
-    balls_left = 120 - running_legal_balls
-    required_rpb = runs_left_to_get / balls_left
-    if required_rpb > 6:
-        return 1
-    return 0
-
-
+# pass the connection to t20_cricket.duckdb as the second parameter
 def get_certainty_deltas(seasons: list, conn, save_instead_of_return=True):
     df = conn.execute("""WITH innings_summary AS (
   SELECT
@@ -135,7 +100,7 @@ ORDER BY
     # Remove canceled game
     first_innings = first_innings[
         first_innings['match_id'] != '1473495'
-    ].copy()
+        ].copy()
 
     # first innings
     X_fi = first_innings[[
@@ -161,10 +126,11 @@ ORDER BY
 
     mean_first_innings_score = first_innings['final_innings_score'].mean()  # for centering
 
-    X_fi_wp = np.asarray(first_innings["final_innings_score"] - mean_first_innings_score).reshape(
+    fi_one = first_innings.drop_duplicates('match_id').copy()
+    X_fi_wp = np.asarray(fi_one["final_innings_score"] - mean_first_innings_score).reshape(
         -1, 1
     )
-    y_fi_wp = first_innings["batting_team_won"]
+    y_fi_wp = fi_one["batting_team_won"]
 
     first_innings_wp_regressor = LogisticRegression(random_state=19).fit(X_fi_wp, y_fi_wp)
 
@@ -199,30 +165,29 @@ ORDER BY
         runs_left_to_get=('runs_left_to_get', 'mean')
     )
 
-    X_si['required_rpb'] = X_si.apply(get_required_rpb, axis=1)
-    X_si['empirically_adjusted_runs_left_to_get'] = X_si.apply(get_empirically_adjusted_runs_left_to_get,
-                                                               axis=1,
-                                                               empirical_runs_required_average=empirical_runs_required_average)
-    X_si['empirically_adjusted_required_rpb'] = X_si.apply(get_empirically_adjusted_required_rpb,
-                                                           axis=1,
-                                                           empirical_runs_required_average=empirical_runs_required_average)
+    balls_left = (120 - X_si['running_legal_balls']).clip(lower=1)  # prevents division by 0
+    par_left = X_si['running_legal_balls'].map(empirical_runs_required_average['runs_left_to_get'])
+    X_si['deficit_z'] = (X_si['runs_left_to_get'] - par_left) / np.sqrt(balls_left)  # to prevent probability jumps
+    # when fewer balls remain
+    X_si['wickets_remaining'] = 10 - X_si['running_total_wickets']
 
     second_innings_wp_regressor = LogisticRegression(random_state=19)
-    current_situation_features = ['running_legal_balls', 'running_total_wickets', 'runs_left_to_get',
-                                  'empirically_adjusted_runs_left_to_get',
-                                  'empirically_adjusted_required_rpb']
-    second_innings_wp_regressor.fit(X_si[current_situation_features], y_si)
+    current_situation_features = ['runs_left_to_get', 'deficit_z',
+                                  'wickets_remaining']
+    finished_chases = (X_si['runs_left_to_get'] <= 0 | (X_si['running_total_wickets'] >= 10) | (
+                X_si['running_legal_balls'] >= 120))
+    second_innings_wp_regressor.fit(X_si[current_situation_features][~finished_chases], y_si[~finished_chases])
 
     X_si_eval = X_si[current_situation_features].to_numpy()
     wp = second_innings_wp_regressor.predict_proba(X_si_eval)[:, 1]
 
     successful_chase_mask = X_si['runs_left_to_get'] <= 0
     all_out_mask = (~successful_chase_mask) & (X_si['running_total_wickets'] >= 10)
-    unsuccessful_chase_mask = X_si.apply(unchaseable_situation, axis=1)
+    failed_chase_mask = (~successful_chase_mask) & (X_si['running_legal_balls'] >= 120)
 
     wp = np.where(successful_chase_mask, 1.0, wp)
     wp = np.where(all_out_mask, 0.0, wp)
-    # wp = np.where(unsuccessful_chase_mask, 0.0, wp)
+    wp = np.where(failed_chase_mask, 0.0, wp)
 
     second_innings["batting_team_confidence_score"] = (
             100 * wp
