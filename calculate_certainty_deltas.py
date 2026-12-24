@@ -20,18 +20,12 @@ def get_runs_left_to_get(row):
 
 # pass the connection to t20_cricket.duckdb as the second parameter
 def get_certainty_deltas(seasons: list, conn, save_instead_of_return=True):
-    df = conn.execute("""WITH innings_summary AS (
-  SELECT
-    match_id,
-    SUM(runs_total) AS innings_runs
-  FROM balls
-  WHERE innings = 1
-  GROUP BY match_id
-),
-ball_details AS (
+    df = conn.execute("""
+    WITH innings_base AS (
   SELECT
     b.match_id,
     m.season,
+    m.method,
     b.innings,
     b.over,
     b.ball,
@@ -49,6 +43,9 @@ ball_details AS (
       ORDER BY b.over, b.ball 
       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
     ) AS running_legal_balls,
+    SUM(CASE WHEN COALESCE(b.extras_wides, 0) = 0 AND COALESCE(b.extras_noballs, 0) = 0 THEN 1 ELSE 0 END) OVER (
+      PARTITION BY b.match_id, b.innings
+    ) AS total_legal_balls,
     SUM(b.runs_total) OVER (
       PARTITION BY b.match_id, b.innings 
       ORDER BY b.over, b.ball 
@@ -61,15 +58,34 @@ ball_details AS (
       PARTITION BY b.match_id, b.innings 
       ORDER BY b.over, b.ball 
       ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-    ) AS running_total_wickets
+    ) AS running_total_wickets,
+    SUM(CASE WHEN b.wicket_kind IS NOT NULL THEN 1 ELSE 0 END) OVER (
+      PARTITION BY b.match_id, b.innings
+    ) AS total_innings_wickets
   FROM balls b
   JOIN matches m ON b.match_id = m.match_id
   WHERE m.league = 'Indian Premier League' 
      OR m.league LIKE '%IPL%'
+),
+first_innings_summary AS (
+  SELECT
+    match_id,
+    MAX(final_innings_score) AS innings_runs,
+    MAX(
+      CASE
+        WHEN total_innings_wickets < 10 AND total_legal_balls < 120
+          THEN total_legal_balls
+        ELSE 120
+      END
+    ) AS first_innings_length
+  FROM innings_base
+  WHERE innings = 1
+  GROUP BY match_id
 )
 SELECT
   bd.match_id,
   bd.season,
+  bd.method,
   bd.batter,
   bd.bowler,
   bd.team_batting,
@@ -81,52 +97,73 @@ SELECT
   bd.is_legal_ball,
   bd.is_noball,
   bd.running_legal_balls,
+  CASE
+    WHEN bd.innings = 1
+      THEN fi.first_innings_length
+    WHEN bd.innings = 2
+      THEN LEAST(
+        fi.first_innings_length,
+        CASE
+          WHEN bd.total_innings_wickets < 10
+           AND bd.total_legal_balls < 120
+           AND bd.final_innings_score < (fi.innings_runs + 1)
+            THEN bd.total_legal_balls
+          ELSE 120
+        END
+      )
+    ELSE 120
+  END AS innings_length,
   bd.running_total_score,
   bd.final_innings_score,
   bd.is_wicket,
   bd.running_total_wickets,
-  CASE WHEN bd.innings = 2 THEN ins.innings_runs + 1 ELSE NULL END AS runs_chasing,
+  CASE WHEN bd.innings = 2 THEN fi.innings_runs + 1 ELSE NULL END AS runs_chasing,
   CASE WHEN bd.team_batting = bd.match_winner THEN TRUE ELSE FALSE END AS batting_team_won
-FROM ball_details bd
-LEFT JOIN innings_summary ins ON bd.match_id = ins.match_id
+FROM innings_base bd
+LEFT JOIN first_innings_summary fi ON bd.match_id = fi.match_id
 ORDER BY 
   bd.match_id, 
   bd.innings, 
   bd.over, 
-  bd.ball;""").df()
+  bd.ball;
+    """).df()
+
+    df['balls_remaining'] = df['innings_length'] - df['running_legal_balls']
+
+    # Remove canceled game
+    df = df[
+        df['match_id'] != '1473495'
+        ].copy()
+
     first_innings = df[(df.innings_number == 1) & (df.season.isin(seasons))]
     second_innings = df[(df.innings_number == 2) & (df.season.isin(seasons))]
 
-    # Remove canceled game
-    first_innings = first_innings[
-        first_innings['match_id'] != '1473495'
-        ].copy()
-
     # first innings
     X_fi = first_innings[[
+        'innings_length',
         'running_total_score',
-        'running_legal_balls',
+        'balls_remaining',
         'running_total_wickets',
         'final_innings_score',
     ]]
-    y_fi = first_innings['batting_team_won']
 
+    X_fi_train = X_fi[~(X_fi.innings_length < 120)]
     expected_runs_regressor = HistGradientBoostingRegressor(random_state=19,
-                                                            monotonic_cst=[-1, -1],
+                                                            monotonic_cst=[1, -1],
                                                             min_samples_leaf=200)
-    resources_burned_features = ['running_legal_balls', 'running_total_wickets']
+    resources_burned_features = ['balls_remaining', 'running_total_wickets']
 
-    expected_runs_regressor.fit(X_fi[resources_burned_features],
-                                X_fi['final_innings_score'] - X_fi['running_total_score'])
+    expected_runs_regressor.fit(X_fi_train[resources_burned_features],
+                                X_fi_train['final_innings_score'] - X_fi_train['running_total_score'])
 
     X_fi['expected_runs_to_score'] = expected_runs_regressor.predict(X_fi[resources_burned_features])
     X_fi['xR'] = X_fi['expected_runs_to_score'].apply(clean_expected_runs_to_score)
 
     X_fi['xS'] = X_fi['running_total_score'] + X_fi['xR']
 
-    mean_first_innings_score = first_innings['final_innings_score'].mean()  # for centering
+    mean_first_innings_score = X_fi_train['final_innings_score'].mean()  # for centering
 
-    fi_one = first_innings.drop_duplicates('match_id').copy()
+    fi_one = first_innings[first_innings.innings_length >= 120].drop_duplicates('match_id').copy()
     X_fi_wp = np.asarray(fi_one["final_innings_score"] - mean_first_innings_score).reshape(
         -1, 1
     )
@@ -150,23 +187,25 @@ ORDER BY
 
     X_si = second_innings[[
         'running_total_score',
-        'running_legal_balls',
+        'balls_remaining',
         'running_total_wickets',
         'runs_chasing',
         'final_innings_score',
+        'method'
     ]].copy()
+    dls_chases = (X_si['method'] == 'D/L')
     y_si = second_innings['batting_team_won']
 
     X_si['runs_left_to_get'] = X_si.apply(get_runs_left_to_get, axis=1)
 
     # only winning situations
-    empirical_runs_required_average = X_si[X_si.final_innings_score >= X_si.runs_chasing].groupby(
-        ['running_legal_balls']).agg(
+    empirical_runs_required_average = X_si[(~dls_chases) & (X_si.final_innings_score >= X_si.runs_chasing)].groupby(
+        ['balls_remaining']).agg(
         runs_left_to_get=('runs_left_to_get', 'mean')
     )
 
-    balls_left = (120 - X_si['running_legal_balls']).clip(lower=1)  # prevents division by 0
-    par_left = X_si['running_legal_balls'].map(empirical_runs_required_average['runs_left_to_get'])
+    balls_left = X_si['balls_remaining'].clip(lower=1)  # prevents division by 0
+    par_left = X_si['balls_remaining'].map(empirical_runs_required_average['runs_left_to_get'])
     X_si['deficit_z'] = (X_si['runs_left_to_get'] - par_left) / np.sqrt(balls_left)  # to prevent probability jumps
     # when fewer balls remain
     X_si['wickets_remaining'] = 10 - X_si['running_total_wickets']
@@ -175,15 +214,16 @@ ORDER BY
     current_situation_features = ['runs_left_to_get', 'deficit_z',
                                   'wickets_remaining']
     finished_chases = (X_si['runs_left_to_get'] <= 0 | (X_si['running_total_wickets'] >= 10) | (
-                X_si['running_legal_balls'] >= 120))
-    second_innings_wp_regressor.fit(X_si[current_situation_features][~finished_chases], y_si[~finished_chases])
+                X_si['balls_remaining'] <= 0))
+    second_innings_wp_regressor.fit(X_si[current_situation_features][~(finished_chases | dls_chases)],
+                                    y_si[~(finished_chases | dls_chases)])
 
     X_si_eval = X_si[current_situation_features].to_numpy()
     wp = second_innings_wp_regressor.predict_proba(X_si_eval)[:, 1]
 
     successful_chase_mask = X_si['runs_left_to_get'] <= 0
     all_out_mask = (~successful_chase_mask) & (X_si['running_total_wickets'] >= 10)
-    failed_chase_mask = (~successful_chase_mask) & (X_si['running_legal_balls'] >= 120)
+    failed_chase_mask = (~successful_chase_mask) & (X_si['balls_remaining'] <= 0)
 
     wp = np.where(successful_chase_mask, 1.0, wp)
     wp = np.where(all_out_mask, 0.0, wp)
