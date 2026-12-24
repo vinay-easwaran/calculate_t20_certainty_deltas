@@ -4,9 +4,11 @@ from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.linear_model import LogisticRegression
 
 
-def clean_expected_runs_to_score(expected_runs_to_score):
-    cleaned = expected_runs_to_score
+def clean_expected_runs_to_score(row):
+    cleaned = row.expected_runs_to_score
     if cleaned < 0:
+        return 0
+    if row.balls_remaining == 0:
         return 0
     return cleaned
 
@@ -145,6 +147,7 @@ ORDER BY
         'balls_remaining',
         'running_total_wickets',
         'final_innings_score',
+        'running_legal_balls'
     ]]
 
     X_fi_train = X_fi[~(X_fi.innings_length < 120)]
@@ -157,11 +160,14 @@ ORDER BY
                                 X_fi_train['final_innings_score'] - X_fi_train['running_total_score'])
 
     X_fi['expected_runs_to_score'] = expected_runs_regressor.predict(X_fi[resources_burned_features])
-    X_fi['xR'] = X_fi['expected_runs_to_score'].apply(clean_expected_runs_to_score)
+    X_fi['xR'] = X_fi.apply(clean_expected_runs_to_score, axis=1)
 
     X_fi['xS'] = X_fi['running_total_score'] + X_fi['xR']
 
     mean_first_innings_score = X_fi_train['final_innings_score'].mean()  # for centering
+    mean_first_innings_score_at_juncture = X_fi.groupby('running_legal_balls').agg(
+        running_total_score=('running_total_score', 'mean')
+    )
 
     fi_one = first_innings[first_innings.innings_length >= 120].drop_duplicates('match_id').copy()
     X_fi_wp = np.asarray(fi_one["final_innings_score"] - mean_first_innings_score).reshape(
@@ -171,7 +177,9 @@ ORDER BY
 
     first_innings_wp_regressor = LogisticRegression(random_state=19).fit(X_fi_wp, y_fi_wp)
 
-    X_fi_eval = np.asarray(X_fi["xS"] - mean_first_innings_score).reshape(-1, 1)
+    X_fi_eval = np.asarray(
+        X_fi["xS"] - X_fi['innings_length'].map(mean_first_innings_score_at_juncture['running_total_score'])
+    ).reshape(-1, 1) # above/below par calculated as a function of innings length
     wp = first_innings_wp_regressor.predict_proba(X_fi_eval)[:, 1]
 
     first_innings["xS"] = X_fi["xS"]
@@ -214,7 +222,7 @@ ORDER BY
     current_situation_features = ['runs_left_to_get', 'deficit_z',
                                   'wickets_remaining']
     finished_chases = (X_si['runs_left_to_get'] <= 0 | (X_si['running_total_wickets'] >= 10) | (
-                X_si['balls_remaining'] <= 0))
+            X_si['balls_remaining'] <= 0))
     second_innings_wp_regressor.fit(X_si[current_situation_features][~(finished_chases | dls_chases)],
                                     y_si[~(finished_chases | dls_chases)])
 
